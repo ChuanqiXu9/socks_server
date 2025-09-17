@@ -1,0 +1,39 @@
+build/
+*.o
+*.pcm
+*.so
+*.a
+
+socks_server
+*.exe
+
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+.DS_Store
+Thumbs.db
+
+*.log
+
+# 临时文件
+*.tmp
+*.temp
+
+# CMake 文件
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+
+# 编译数据库
+compile_commands.json
+
+__pycache__
+__pycache__/*
+
+# 测试下载的图片文件
+test/tmp/
+test/tmp/*
