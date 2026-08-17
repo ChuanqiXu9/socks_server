@@ -13,6 +13,14 @@ import socks.common;
 namespace crypto {
 
 namespace {
+std::string normalize_method(std::string method) {
+    std::transform(method.begin(), method.end(), method.begin(),
+                   [](unsigned char ch) {
+                       return static_cast<char>(::tolower(ch));
+                   });
+    return method;
+}
+
 // Supported encryption methods mapping
 const std::unordered_map<std::string, MethodInfo> supported_methods = {
     // OpenSSL stream encryption
@@ -544,19 +552,19 @@ void OpenSSLStreamCrypto::clean() {
 } // namespace
 
 Cryptor::Cryptor(const std::string &password, const std::string &method)
-    : password_(password), method_(method), iv_sent_(false) {
+    : password_(password), method_(normalize_method(method)), iv_sent_(false) {
 
-    method_info_ = get_method_info(method);
+    method_info_ = get_method_info(method_);
     if (method_info_.key_len == 0 && method_info_.iv_len == 0) {
         throw std::runtime_error("Method not supported: " + method);
     }
 
     cipher_iv_ = random_string(method_info_.iv_len);
-    cipher_ = get_cipher(password, method, CipherOp::ENCRYPT, cipher_iv_);
+    cipher_ = get_cipher(password, method_, CipherOp::ENCRYPT, cipher_iv_);
 }
 
 MethodInfo Cryptor::get_method_info(const std::string &method) {
-    auto it = supported_methods.find(method);
+    auto it = supported_methods.find(normalize_method(method));
     if (it != supported_methods.end()) {
         return it->second;
     }
@@ -611,20 +619,26 @@ socks::data Cryptor::decrypt(socks::data_view data) {
     }
 
     if (!decipher_) {
-        if (data.size() < method_info_.iv_len) {
-            throw std::runtime_error("Data too short to extract IV");
+        pending_decipher_data_.insert(pending_decipher_data_.end(), data.begin(),
+                                      data.end());
+        if (pending_decipher_data_.size() < method_info_.iv_len) {
+            return {};
         }
 
-        decipher_iv_ =
-            socks::data(data.begin(), data.begin() + method_info_.iv_len);
+        decipher_iv_ = socks::data(
+            pending_decipher_data_.begin(),
+            pending_decipher_data_.begin() + method_info_.iv_len);
 
         decipher_ =
             get_cipher(password_, method_, CipherOp::DECRYPT, decipher_iv_);
 
-        auto remaining = data.subspan(method_info_.iv_len);
+        socks::data remaining(
+            pending_decipher_data_.begin() + method_info_.iv_len,
+            pending_decipher_data_.end());
+        pending_decipher_data_.clear();
 
         if (remaining.empty())
-            return socks::data(remaining.begin(), remaining.end());
+            return {};
 
         return decipher_->decrypt(remaining);
     }
@@ -762,27 +776,48 @@ SodiumStreamCrypto::SodiumStreamCrypto(const std::string &cipher_name,
 }
 
 socks::data SodiumStreamCrypto::update(socks::data_view data) {
-    socks::data result(data.size());
+    if (data.empty()) {
+        return {};
+    }
+
+    // libsodium's *_xor_ic APIs start at a block boundary. Preserve the byte
+    // offset within the current 64-byte block across multiple calls by
+    // prepending zero bytes and discarding their encrypted output.
+    constexpr size_t BLOCK_SIZE = 64;
+    const size_t padding = counter_ % BLOCK_SIZE;
+
+    socks::data padded_data(padding + data.size(), 0);
+    std::copy(data.begin(), data.end(), padded_data.begin() + padding);
+    socks::data padded_result(padded_data.size());
+
+    int ret = 0;
 
     if (cipher_name_ == "salsa20") {
-        crypto_stream_salsa20_xor_ic(result.data(), data.data(), data.size(),
-                                     iv_.data(), counter_ / 64, key_.data());
+        ret = crypto_stream_salsa20_xor_ic(
+            padded_result.data(), padded_data.data(), padded_data.size(),
+            iv_.data(), counter_ / BLOCK_SIZE, key_.data());
     } else if (cipher_name_ == "chacha20") {
-        crypto_stream_chacha20_xor_ic(result.data(), data.data(), data.size(),
-                                      iv_.data(), counter_ / 64, key_.data());
+        ret = crypto_stream_chacha20_xor_ic(
+            padded_result.data(), padded_data.data(), padded_data.size(),
+            iv_.data(), counter_ / BLOCK_SIZE, key_.data());
     } else if (cipher_name_ == "chacha20-ietf") {
-        crypto_stream_chacha20_ietf_xor_ic(result.data(), data.data(),
-                                           data.size(), iv_.data(),
-                                           counter_ / 64, key_.data());
+        ret = crypto_stream_chacha20_ietf_xor_ic(
+            padded_result.data(), padded_data.data(), padded_data.size(),
+            iv_.data(), counter_ / BLOCK_SIZE, key_.data());
     } else if (cipher_name_ == "xchacha20") {
-        crypto_stream_xchacha20_xor_ic(result.data(), data.data(), data.size(),
-                                       iv_.data(), counter_ / 64, key_.data());
+        ret = crypto_stream_xchacha20_xor_ic(
+            padded_result.data(), padded_data.data(), padded_data.size(),
+            iv_.data(), counter_ / BLOCK_SIZE, key_.data());
     } else {
         throw std::runtime_error("Unsupported sodium cipher: " + cipher_name_);
     }
 
+    if (ret != 0) {
+        throw std::runtime_error("Sodium stream encryption failed");
+    }
+
     counter_ += data.size();
-    return result;
+    return socks::data(padded_result.begin() + padding, padded_result.end());
 }
 
 socks::data SodiumStreamCrypto::encrypt(socks::data_view data) {
@@ -896,17 +931,20 @@ void cleanup_crypto() {}
 
 socks::data encrypt_all(const std::string &password, const std::string &method,
                         socks::data_view data) {
-    auto it = supported_methods.find(method);
+    const auto normalized_method = normalize_method(method);
+    auto it = supported_methods.find(normalized_method);
     if (it == supported_methods.end()) {
         throw std::runtime_error("Method not supported: " + method);
     }
     MethodInfo method_info = it->second;
 
-    auto [key, iv] =
-        evp_bytes_to_key(password, method_info.key_len, method_info.iv_len);
+    // UDP packets are encrypted independently and must use a fresh IV/salt to
+    // avoid reusing the same stream or nonce for every datagram.
+    auto iv = random_string(method_info.iv_len);
 
-    Cryptor cryptor(password, method);
-    auto cipher = cryptor.get_cipher(password, method, CipherOp::ENCRYPT, iv);
+    Cryptor cryptor(password, normalized_method);
+    auto cipher = cryptor.get_cipher(password, normalized_method,
+                                     CipherOp::ENCRYPT, iv);
 
     socks::data result = iv;
 
@@ -920,7 +958,8 @@ socks::data encrypt_all(const std::string &password, const std::string &method,
 socks::data decrypt_all(const std::string &password, const std::string &method,
                         socks::data_view data) {
 
-    auto it = supported_methods.find(method);
+    const auto normalized_method = normalize_method(method);
+    auto it = supported_methods.find(normalized_method);
     if (it == supported_methods.end()) {
         throw std::runtime_error("Method not supported: " + method);
     }
@@ -934,8 +973,9 @@ socks::data decrypt_all(const std::string &password, const std::string &method,
 
     auto encrypted_data = data.subspan(method_info.iv_len);
 
-    Cryptor cryptor(password, method);
-    auto decipher = cryptor.get_cipher(password, method, CipherOp::DECRYPT, iv);
+    Cryptor cryptor(password, normalized_method);
+    auto decipher = cryptor.get_cipher(password, normalized_method,
+                                       CipherOp::DECRYPT, iv);
 
     return decipher->decrypt_once(encrypted_data);
 }

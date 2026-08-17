@@ -46,6 +46,7 @@ export class Cryptor {
     std::unique_ptr<CryptoBase> cipher_;
     std::unique_ptr<CryptoBase> decipher_;
     socks::data decipher_iv_;
+    socks::data pending_decipher_data_;
     MethodInfo method_info_;
 
   public:

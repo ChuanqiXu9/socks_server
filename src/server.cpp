@@ -232,41 +232,68 @@ class SocksHandler {
                         client_socket_.get_address().host,
                         client_socket_.get_address().port);
 
-            // Receive data sent by client (contains salt and encrypted target
-            // address)
             client_socket_.set_recv_timeout(5, 0);
-            auto received_data = client_socket_.recv(32 * 1024);
-            if (received_data.empty()) {
-                logger::elog("Client {}:{} sent empty data",
-                             client_socket_.get_address().host,
-                             client_socket_.get_address().port);
-                throw std::runtime_error("Empty shadowsocks request");
+            socks::data decrypted_data;
+
+            // TCP may split the salt, encrypted length, payload, and address at
+            // arbitrary byte boundaries. Keep receiving until the complete
+            // Shadowsocks destination address is authenticated and available.
+            while (true) {
+                auto received_data = client_socket_.recv(32 * 1024);
+                if (received_data.empty()) {
+                    logger::elog("Client {}:{} sent empty data",
+                                 client_socket_.get_address().host,
+                                 client_socket_.get_address().port);
+                    throw std::runtime_error("Incomplete shadowsocks request");
+                }
+
+                logger::log(
+                    "Client {}:{} received {} bytes of shadowsocks request data",
+                    client_socket_.get_address().host,
+                    client_socket_.get_address().port, received_data.size());
+
+                try {
+                    auto decrypted_chunk = decryptor_->decrypt(received_data);
+                    decrypted_data.insert(decrypted_data.end(),
+                                          decrypted_chunk.begin(),
+                                          decrypted_chunk.end());
+                } catch (const std::exception &e) {
+                    logger::elog("Client {}:{} decryption failed: {}",
+                                 client_socket_.get_address().host,
+                                 client_socket_.get_address().port, e.what());
+                    throw;
+                }
+
+                if (decrypted_data.empty())
+                    continue;
+
+                size_t address_size = 0;
+                auto address_type =
+                    static_cast<socks::AddressType>(decrypted_data[0]);
+                switch (address_type) {
+                case socks::AddressType::IPV4:
+                    address_size = 1 + 4 + 2;
+                    break;
+                case socks::AddressType::IPV6:
+                    address_size = 1 + 16 + 2;
+                    break;
+                case socks::AddressType::DOMAIN:
+                    if (decrypted_data.size() < 2)
+                        continue;
+                    address_size = 1 + 1 + decrypted_data[1] + 2;
+                    break;
+                default:
+                    throw std::runtime_error("Unsupported address type");
+                }
+
+                if (decrypted_data.size() >= address_size)
+                    break;
             }
 
             logger::log(
-                "Client {}:{} received {} bytes of shadowsocks request data",
+                "Client {}:{} decrypted successfully, got {} bytes of data",
                 client_socket_.get_address().host,
-                client_socket_.get_address().port, received_data.size());
-
-            socks::data decrypted_data;
-            try {
-                decrypted_data = decryptor_->decrypt(received_data);
-                if (decrypted_data.empty()) {
-                    logger::elog("Client {}:{} decrypted data is empty",
-                                 client_socket_.get_address().host,
-                                 client_socket_.get_address().port);
-                    throw std::runtime_error("Decrypted data is empty");
-                }
-                logger::log(
-                    "Client {}:{} decrypted successfully, got {} bytes of data",
-                    client_socket_.get_address().host,
-                    client_socket_.get_address().port, decrypted_data.size());
-            } catch (const std::exception &e) {
-                logger::elog("Client {}:{} decryption failed: {}",
-                             client_socket_.get_address().host,
-                             client_socket_.get_address().port, e.what());
-                throw;
-            }
+                client_socket_.get_address().port, decrypted_data.size());
 
             co_return parse_shadowsocks_address(
                 socks::data_view(decrypted_data));
